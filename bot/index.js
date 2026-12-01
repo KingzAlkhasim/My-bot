@@ -242,11 +242,22 @@ async function wipeAuth() {
 }
 const MAX_PAIR_ATTEMPTS = 4 // stop hammering WhatsApp, repeated codes trigger the "too many attempts" block
 
+// Baileys' own version lookup can lag behind; WhatsApp rejects old versions with 405. Take the newest of both sources.
+async function waVersion() {
+  let best = null
+  try { best = (await fetchLatestBaileysVersion()).version } catch {}
+  try {
+    const r = await fetch('https://web.whatsapp.com/sw.js', { headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'sec-fetch-mode': 'navigate' } })
+    const rev = Number(/"client_revision":\s*(\d+)/.exec(await r.text())?.[1])
+    if (rev && (!best || rev > best[2])) best = [2, 3000, rev]
+  } catch {}
+  return best || undefined
+}
+
 async function start() {
   const { state, saveCreds } = process.env.AUTH_STORE === 'supabase' ? await useSupabaseAuthState(db) : await useMultiFileAuthState('auth')
-  const vr = await fetchLatestBaileysVersion().catch(e => ({ error: String(e).slice(0, 80) }))
-  const version = process.env.WA_VERSION ? process.env.WA_VERSION.split('.').map(Number) : vr.version // optional manual override
-  console.log('WhatsApp web version:', version ? version.join('.') : `library default (latest lookup failed: ${vr.error || '?'})`)
+  const version = process.env.WA_VERSION ? process.env.WA_VERSION.split('.').map(Number) : await waVersion() // WA_VERSION = manual override
+  console.log('WhatsApp web version:', version ? version.join('.') : 'library default')
   const s = sock = makeWASocket({
     ...(version && { version }), auth: state, logger: pino({ level: process.env.LOG_LEVEL || 'warn' }),
     browser: Browsers.ubuntu('Chrome'), markOnlineOnConnect: false
