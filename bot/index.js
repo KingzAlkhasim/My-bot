@@ -3,7 +3,7 @@ import pino from 'pino'
 import { useSupabaseAuthState } from './supabaseAuth.js'
 import qrcode from 'qrcode-terminal'
 import { createClient } from '@supabase/supabase-js'
-import makeWASocket, { downloadMediaMessage, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from '@whiskeysockets/baileys'
+import makeWASocket, { downloadMediaMessage, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers, normalizeMessageContent } from '@whiskeysockets/baileys'
 
 const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY)
 const OWNER = process.env.OWNER_NUMBER
@@ -98,12 +98,13 @@ const HISTORY_TURNS = 14, HISTORY_TTL = 24 * 3600e3
 const MAX_AI_PER_HOUR = +process.env.AI_MAX_PER_HOUR || 15, MAX_AI_PER_DAY = +process.env.AI_MAX_PER_DAY || 40 // per contact
 const aiCount = new Map()
 
-async function aiReply(parts, jid, voice = false) {
+async function aiReply(parts, jid, voice = false, rule = '') {
   try {
     const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
-    const base = (settings.system_prompt || '').trim() || process.env.AI_PERSONA ||
+    const base = splitPrompt(settings.system_prompt).general || process.env.AI_PERSONA ||
       `You chat on behalf of the owner. Keep replies brief and natural, continue the conversation using the earlier messages, ask a clarifying question when needed, never promise anything you cannot do and never share private info. If you cannot help, say the owner will follow up personally. Reply in the same language the contact used. If they sent a voice note or an image, respond to what is in it.`
     const intro = base + (settings.ai_style ? `\nStyle: ${settings.ai_style}.` : '') +
+      (rule ? `\nIMPORTANT, for THIS contact follow these rules strictly; they override the general style: ${rule}` : '') +
       (voice ? '\nYour reply will be spoken aloud: keep it under 3 short sentences, plain spoken words, no emojis, no markdown, no lists.' : '')
     const past = (history.get(jid) || []).filter(h => Date.now() - h.t < HISTORY_TTL).slice(-HISTORY_TURNS)
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_API_KEY}`, {
@@ -163,6 +164,22 @@ async function sendVoice(jid, text) {
   return true
 }
 
+const RULE = /^\s*@([\d+\s,@]+?)\s*[:=]\s*(.+)$/
+function splitPrompt(text) {
+  const rules = [], keep = []
+  for (const line of String(text || '').split('\n')) {
+    const r = RULE.exec(line)
+    if (r) rules.push({ nums: r[1].split(/[,@]/).map(x => x.replace(/\D/g, '')).filter(x => x.length >= 7), text: r[2].trim() })
+    else keep.push(line)
+  }
+  return { general: keep.join('\n').trim(), rules }
+}
+function ruleFor(m) {
+  const ids = [m.key.remoteJid, m.key.remoteJidAlt, m.key.senderPn, m.key.participantPn].filter(Boolean).map(num)
+  const hit = splitPrompt(settings.system_prompt).rules.filter(r => r.nums.some(n => ids.some(i => i === n || (n.length >= 10 && i.endsWith(n.slice(-10))))))
+  if (hit.length) console.log('contact rule applied for', ids[0])
+  return hit.map(r => r.text).join(' ')
+}
 const dmChains = new Map() // one message at a time per contact, so quick messages do not overlap
 
 const contacted = new Map() // numbers that messaged the bot first: the bot never starts a chat with strangers
@@ -200,7 +217,7 @@ async function handleDMNow(m) {
       const media = await mediaParts(m)
       if (media.length) { parts.push(...media); userText = userText || '[sent a voice note or image]' }
     } catch (e) { event('error', null, 'Media download failed: ' + String(e).slice(0, 150)) }
-    if (parts.length) reply = await aiReply(parts, jid, wantVoice)
+    if (parts.length) reply = await aiReply(parts, jid, wantVoice, ruleFor(m))
     if (reply) remember(jid, userText, reply)
   }
   if (!reply) { // AI off, failed, or unsupported message: fall back to the away message, at most once per 6h
@@ -214,7 +231,7 @@ async function handleDMNow(m) {
   await sleep(1500 + Math.random() * 2500)
   if (!(wantVoice && await sendVoice(jid, reply).catch(() => false))) await sock.sendMessage(jid, { text: reply })
   globalThis.botInfo.lastReplyAt = new Date().toISOString()
-  await event('auto_reply', null, `Replied to ${n}`)
+  await event('auto_reply', null, `Replied to ${m.pushName ? m.pushName + ' ' : ''}(${n})`)
 }
 
 let pairAttempts = 0
@@ -318,10 +335,16 @@ async function start() {
     if (type !== 'notify') return
     for (const m of messages) {
       if (m.key.fromMe || !m.message) continue
+      m.message = normalizeMessageContent(m.message) || m.message
       try {
         const jid = m.key.remoteJid
         if (jid.endsWith('@g.us')) { const g = groups.get(jid); if (g?.managed) await handleGroup(m, g) }
-        else if (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid')) await handleDM(m)
+        else if (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid')) {
+          // Group members' phones deliver hidden key/protocol messages to the bot's DMs. Those are NOT chats: ignore them.
+          const x = m.message
+          if (!(x.conversation || x.extendedTextMessage?.text || x.imageMessage || x.audioMessage)) { console.log('ignored hidden DM message:', Object.keys(x).join(',')); continue }
+          await handleDM(m)
+        }
       } catch (e) { event('error', null, String(e).slice(0, 300)) }
     }
   })
