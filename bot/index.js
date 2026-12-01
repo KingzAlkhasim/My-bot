@@ -234,7 +234,7 @@ async function handleDMNow(m) {
   await event('auto_reply', null, `Replied to ${m.pushName ? m.pushName + ' ' : ''}(${n})`)
 }
 
-let pairAttempts = 0
+let pairAttempts = 0, failStreak = 0 // failStreak: closes in a row without ever opening (drives the back-off)
 async function wipeAuth() {
   await sleep(1500) // let any last credential write finish first
   if (process.env.AUTH_STORE === 'supabase') await db.from('wa_auth').delete().neq('key', '')
@@ -244,7 +244,9 @@ const MAX_PAIR_ATTEMPTS = 4 // stop hammering WhatsApp, repeated codes trigger t
 
 async function start() {
   const { state, saveCreds } = process.env.AUTH_STORE === 'supabase' ? await useSupabaseAuthState(db) : await useMultiFileAuthState('auth')
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({}))
+  const vr = await fetchLatestBaileysVersion().catch(e => ({ error: String(e).slice(0, 80) }))
+  const version = process.env.WA_VERSION ? process.env.WA_VERSION.split('.').map(Number) : vr.version // optional manual override
+  console.log('WhatsApp web version:', version ? version.join('.') : `library default (latest lookup failed: ${vr.error || '?'})`)
   const s = sock = makeWASocket({
     ...(version && { version }), auth: state, logger: pino({ level: process.env.LOG_LEVEL || 'warn' }),
     browser: Browsers.ubuntu('Chrome'), markOnlineOnConnect: false
@@ -275,7 +277,7 @@ async function start() {
     }
 
     if (connection === 'open') {
-      console.log('Connected'); globalThis.botInfo.state = 'connected'; pairAttempts = 0; globalThis.pairCode = null
+      console.log('Connected'); globalThis.botInfo.state = 'connected'; pairAttempts = 0; failStreak = 0; globalThis.pairCode = null
       setState('connected'); await syncGroups().catch(e => event('error', null, String(e)))
     }
 
@@ -302,7 +304,10 @@ async function start() {
         setState('pair_paused'); console.log(globalThis.pairCode); return
       }
       // 515 restartRequired is NORMAL right after you enter the code: just reconnect fast with the saved login.
-      setTimeout(() => start().catch(e => console.error('restart failed', e)), code === DisconnectReason.restartRequired ? 500 : wantsPair() ? 5000 : 3000)
+      // Back off when WhatsApp keeps refusing (405/503...): 5s, 10s, 20s ... up to 10 minutes. Never hammer WhatsApp.
+      const wait = code === DisconnectReason.restartRequired ? 500 : Math.min(5000 * 2 ** failStreak++, 600000)
+      if (wait > 20000) console.log(`Retrying in ${Math.round(wait / 1000)}s (failure ${failStreak} in a row)`)
+      setTimeout(() => start().catch(e => console.error('restart failed', e)), wait)
     }
   })
 
